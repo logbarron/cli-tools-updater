@@ -1,251 +1,211 @@
 #!/usr/bin/env -S zsh -f
-# Maintain this workstation's global terminal tools. No update logs are written.
-set -uo pipefail
-setopt NO_BG_NICE
+setopt NO_UNSET PIPE_FAIL NO_BG_NICE
+zmodload zsh/system zsh/zselect || exit 1
 
-# Kernel locks disappear on exit, including crashes. Keep the empty lock file:
-# unlinking it would allow another process to lock a different inode.
-zmodload zsh/system || exit 1
+# Keep this inode in place so every invocation takes the same kernel lock.
 lock_file="${TMPDIR:-/tmp}/updatett-${UID}.lock"
-[[ ! -L "$lock_file" ]] && (umask 077; : >> "$lock_file") || exit 1
-if ! zsystem flock -t 0 "$lock_file" 2>/dev/null; then
+[[ ! -L $lock_file ]] && (umask 077; : >> "$lock_file") || exit 1
+zsystem flock -t 0 "$lock_file" 2>/dev/null || {
     print -ru2 -- 'Another updatett instance is running, or the lock is unavailable.'
     exit 1
-fi
+}
+typeset -a workers=() streams=()
+temp_dir=$(mktemp -d "${TMPDIR:-/tmp}/updatett-op.XXXXXXXX") || exit 1
 
-worker_pid=''
-temp_dir=''
-op_target=''
-typeset -a stopped_pids=()
-
-# Freeze parents before finding children so installers cannot spawn more work
-# while cancellation walks the process tree.
-stop_tree() {
+freeze_children() {
     local child
-    kill -STOP "$1" 2>/dev/null || return 0
-    stopped_pids+=("$1")
     for child in ${(f)"$(pgrep -P "$1" 2>/dev/null)"}; do
-        [[ -n "$child" ]] && stop_tree "$child"
+        kill -STOP "$child" 2>/dev/null || continue
+        stopped+=("$child")
+        freeze_children "$child"
     done
 }
-
 cleanup() {
-    local code=$?
-    trap - INT TERM EXIT
-    if [[ -n "$worker_pid" ]]; then
-        stop_tree "$worker_pid"
-        if (( ${#stopped_pids} )); then
-            kill -TERM "${stopped_pids[@]}" 2>/dev/null || true
-            kill -CONT "${stopped_pids[@]}" 2>/dev/null || true
-            sleep 0.2
-            kill -KILL "${stopped_pids[@]}" 2>/dev/null || true
-        fi
-        wait "$worker_pid" 2>/dev/null || true
+    local exit_code=$?
+    local -a stopped=()
+    trap '' INT TERM
+    (( $#workers || exit_code >= 128 )) && freeze_children "$$"
+    if (( $#stopped )); then
+        kill -TERM $stopped 2>/dev/null
+        kill -CONT $stopped 2>/dev/null
+        zselect -t 20
+        kill -KILL $stopped 2>/dev/null
+        wait 2>/dev/null
     fi
-    if [[ -n "$temp_dir" ]]; then
-        if [[ -f "$temp_dir/installing" ]]; then
-            cp -p "$temp_dir/previous-op" "$op_target" 2>/dev/null || print -ru2 -- 'Could not restore the previous 1Password CLI.'
-        fi
+    if [[ ! -f $temp_dir/installing ]] || cp -p "$temp_dir/previous-op" "$(<"$temp_dir/installing")"; then
         rm -rf -- "$temp_dir"
+    else
+        print -ru2 -- "1Password recovery copy retained in $temp_dir"
     fi
-    # nvm normally retains downloaded Node installers, even after uninstalling.
     if command -v nvm >/dev/null 2>&1; then
         nvm cache clear >/dev/null 2>&1 || print -ru2 -- 'Could not clear the Node installer cache.'
     fi
-    return "$code"
 }
+trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-trap 'cleanup' EXIT
 
-# Wrangler belongs to the default nvm environment, not whichever Node happens
-# to be newest. Native CLIs and uv tools take precedence over app-bundled tools.
-node_ready=0
-export NVM_DIR="${NVM_DIR:-${XDG_CONFIG_HOME:+$XDG_CONFIG_HOME/nvm}}"
+NVM_DIR="${NVM_DIR:-${XDG_CONFIG_HOME:+$XDG_CONFIG_HOME/nvm}}"
 export NVM_DIR="${NVM_DIR:-$HOME/.nvm}"
 export npm_config_logs_max=0 npm_config_fund=false npm_config_engine_strict=true
 export npm_config_allow_scripts=esbuild,workerd,fsevents npm_config_strict_allow_scripts=true
-if [[ -s "$NVM_DIR/nvm.sh" ]]; then
-    source "$NVM_DIR/nvm.sh" --no-use && nvm use default --silent >/dev/null 2>&1 && node_ready=1
-fi
-export PATH="$HOME/.local/bin:$PATH"
-# Wrangler writes debug files even for --version unless explicitly disabled.
 export WRANGLER_WRITE_LOGS=0
-
-is_tty=0
-[[ -t 1 ]] && is_tty=1
-green='' red='' dim='' reset=''
-if (( is_tty )) && [[ -z "${NO_COLOR:-}" ]]; then
-    green=$'\e[32m'; red=$'\e[31m'
-    dim=$'\e[2m'; reset=$'\e[0m'
-fi
-frames=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏)
-row=''
-failures=0
+node_ready=0
+[[ -s $NVM_DIR/nvm.sh ]] && source "$NVM_DIR/nvm.sh" --no-use && nvm use default --silent >/dev/null 2>&1 && node_ready=1
+export PATH="$HOME/.local/bin:$PATH"
 
 version() {
     local output
-    output=$("$1" --version 2>/dev/null) || return 1
-    if [[ "$output" =~ '([0-9]+\.[0-9]+\.[0-9]+([-+][[:alnum:]._-]+)?)' ]]; then
-        print -r -- "$match[1]"
-    else
-        return 1
-    fi
+    output=$("$1" --version </dev/null 2>/dev/null) || return 1
+    [[ $output =~ '[0-9]+\.[0-9]+\.[0-9]+([-+][[:alnum:].+_-]+)?' ]] && print -r -- "$MATCH"
 }
-
-run_quiet() {
-    local result=0 frame=1
-    "$@" </dev/null >/dev/null 2>&1 &
-    worker_pid=$!
-    if (( is_tty )); then
-        while kill -0 "$worker_pid" 2>/dev/null; do
-            printf '\r\033[2K%s %s' "$row" "${frames[frame]}"
-            frame=$((frame % ${#frames} + 1))
-            sleep 0.1
+update_nvm() {
+    local -a repo=(git -C "$NVM_DIR") tags
+    local changes release
+    changes=$($repo status --porcelain --untracked-files=no) && [[ -z $changes ]] || return 1
+    $repo fetch --tags origin || return 1
+    tags=(${(f)"$($repo tag --list 'v[0-9]*' --sort=-version:refname)"}) || return 1
+    release=${tags[(r)v<->.<->.<->]}
+    [[ -n $release ]] && $repo checkout "$release" || return 1
+    node_ready=0
+    source "$NVM_DIR/nvm.sh" --no-use && nvm use default --silent && node_ready=1
+}
+idle() {
+    pgrep -u "$UID" "$@" >/dev/null
+    (( $? == 1 ))
+}
+update_node() {
+    local previous target=$1 old new manifest process_pattern
+    previous=$(nvm version default) || return 1
+    [[ $previous == v<->.<->.<-> && $target == v<->.<->.<-> ]] || return 1
+    [[ $previous != $target ]] || return 0
+    old="$NVM_DIR/versions/node/$previous" new="$NVM_DIR/versions/node/$target"
+    process_pattern=$(print -r -- "$old/" | sed 's/[][\\.^$*+?(){}|]/\\&/g') || return 1
+    idle -f "$process_pattern" || return 75
+    nvm install -b --no-progress "$target" --latest-npm || return 1
+    [[ ${commands[node]:-} == "$new/bin/node" ]] || nvm use "$target" --silent || return 1
+    nvm reinstall-packages "$previous" || return 1
+    for manifest in "$old"/lib/node_modules/{*,@*/*}/package.json(N); do
+        [[ $manifest == "$old"/lib/node_modules/(npm|corepack)/package.json || -f "$new/${manifest#"$old/"}" ]] || return 1
+    done
+    [[ v$(version "$new/bin/node") == "$target" ]] && npm list -g --depth=0 || return 1
+    [[ ! -e $old/bin/wrangler ]] || version "$new/bin/wrangler" || return 1
+    idle -f "$process_pattern" || return 75
+    nvm alias default "$target" && nvm uninstall "$previous"
+}
+install_op() {
+    local target=${commands[op]:-} channel=stable candidate="$temp_dir/unpacked/op.pkg/Payload/op" expected pid
+    local -a downloads packages active daemons
+    local -a verify=(codesign --verify --strict '-R=anchor apple generic and identifier "com.1password.op" and certificate leaf[subject.OU] = "2BUA8C4S2C"')
+    [[ -n $target && $before != unknown ]] || return 1
+    [[ $before != *-* ]] || channel=beta
+    "$target" update --channel "$channel" --directory "$temp_dir" || return 1
+    downloads=("$temp_dir"/*(N)) packages=("$temp_dir"/*.pkg(N))
+    (( $#downloads )) || return 0
+    (( $#packages == 1 )) && pkgutil --check-signature "$packages[1]" || return 1
+    pkgutil --expand-full "$packages[1]" "$temp_dir/unpacked" && $verify "$candidate" || return 1
+    expected=$(version "$candidate") && [[ -f $target && ! -L $target && -w $target ]] || return 1
+    active=($(pgrep -u "$UID" -x op))
+    if (( $#active )); then
+        daemons=($(pgrep -u "$UID" -f '^([^[:space:]]*/)?op daemon([[:space:]]|$)')) || return 1
+        for pid in $active; do (( ${daemons[(Ie)$pid]} )) || return 1; done
+        kill -TERM $active || return 1
+        repeat 10; do
+            idle -x op && break
+            zselect -t 10
         done
     fi
-    wait "$worker_pid" 2>/dev/null || result=$?
-    worker_pid=''
-    (( ! is_tty )) || printf '\r\033[2K'
-    return "$result"
+    idle -x op && cp -p "$target" "$temp_dir/previous-op" || return 1
+    print -r -- "$target" > "$temp_dir/installing" || return 1
+    cp "$candidate" "$target" && $verify "$target" && after=$(version "$target") || return 1
+    [[ $after == "$expected" ]] && rm "$temp_dir/installing"
 }
 
-refresh_environment() {
-    [[ "$1" != nvm ]] || source "$NVM_DIR/nvm.sh" --no-use || return 1
-    if [[ "$1" == nvm || "$1" == node ]]; then
-        nvm use default --silent >/dev/null 2>&1 || return 1
-    fi
+green='' red='' dim='' reset='' erase=''
+[[ ! -t 1 ]] || erase=$'\r\e[2K'
+if [[ -n $erase && -z ${NO_COLOR:-} ]]; then
+    green=$'\e[32m' red=$'\e[31m' dim=$'\e[2m' reset=$'\e[0m'
+fi
+failures=0
+failed() {
+    print -r -- "$row ${red}✗ $1$reset"
+    (( ++failures ))
+    return 1
 }
-
-update_tool() {
-    local name=$1 binary=$2 before after code
+update() {
+    local binary=$2 row before after='' code
+    printf -v row '%-18s' "$1"
     shift 2
-    if ! command -v "$binary" >/dev/null 2>&1; then
-        printf '%-18s %s✗ missing (%s)%s\n' "$name" "$red" "$binary" "$reset"
-        (( failures++ ))
-        return 0
-    fi
-    before=$(version "$binary") || before='unknown'
-    row=$(printf '%-18s %s' "$name" "$before")
-    if [[ "$binary" == (node|npm|wrangler) && "$node_ready" == 0 ]]; then
-        printf '%s %s✗ default Node unavailable%s\n' "$row" "$red" "$reset"
-        (( failures++ ))
-    elif run_quiet "$@" && refresh_environment "$binary"; then
-        after=$(version "$binary") || after=''
-        if [[ -z "$after" ]]; then
-            printf '%s %s✗ version check failed%s\n' "$row" "$red" "$reset"
-            (( failures++ ))
-        elif [[ "$before" == "$after" ]]; then
-            printf '%s %s✓%s %s(unchanged)%s\n' "$row" "$green" "$reset" "$dim" "$reset"
+    print -r -- $'\t'"$row"
+    command -v "$binary" >/dev/null || { failed "missing ($binary)"; return 1; }
+    before=$(version "$binary") || before=unknown
+    row+=" $before"
+    print -r -- $'\t'"$row"
+    if [[ $binary == (node|npm|wrangler) && $node_ready == 0 ]]; then
+        failed 'default Node unavailable'
+    elif "$@" </dev/null >/dev/null 2>&1; then
+        [[ -n $after ]] || after=$(version "$binary") || { failed 'version check failed'; return 1; }
+        if [[ $after == $before ]]; then
+            print -r -- "$row ${green}✓$reset ${dim}(unchanged)$reset"
         else
-            printf '%s → %s%s ✓%s\n' "$row" "$green" "$after" "$reset"
+            print -r -- "$row → $green$after ✓$reset"
         fi
     else
         code=$?
-        if [[ "$binary" == node && "$code" == 75 ]]; then
-            printf '%s %s✗ Node environment in use; retry when it is idle%s\n' "$row" "$red" "$reset"
+        if [[ $binary == node && $code == 75 ]]; then
+            failed 'Node environment in use; retry when it is idle'
         else
-            printf '%s %s✗ update failed (exit %s)%s\n' "$row" "$red" "$code" "$reset"
+            failed "update failed (exit $code)"
         fi
-        [[ "$binary" != node ]] || node_ready=0
-        (( failures++ ))
     fi
-    return 0
 }
-
-update_nvm() {
-    local release
-    git -C "$NVM_DIR" diff --quiet && git -C "$NVM_DIR" diff --cached --quiet || return 1
-    git -C "$NVM_DIR" fetch --tags origin || return 1
-    for release in ${(f)"$(git -C "$NVM_DIR" tag --list 'v[0-9]*' --sort=-version:refname)"}; do
-        if [[ "$release" =~ '^v[0-9]+\.[0-9]+\.[0-9]+$' ]]; then
-            git -C "$NVM_DIR" checkout "$release"
-            return $?
-        fi
-    done
-    return 1
+uv_tools() {
+    UV_NO_MODIFY_PATH=1 update uv uv uv self update
+    update Ruff ruff uv tool upgrade ruff
+    update ty ty uv tool upgrade ty
 }
-
-update_node() {
-    local previous target previous_path target_path manifest module
-    previous=$(nvm version default) || return 1
-    target=$(nvm version-remote --lts) || return 1
-    [[ "$previous" =~ '^v[0-9]+\.[0-9]+\.[0-9]+$' && "$target" =~ '^v[0-9]+\.[0-9]+\.[0-9]+$' ]] || return 1
-    [[ "$previous" != "$target" ]] || return 0
-    previous_path="$NVM_DIR/versions/node/$previous"
-    target_path="$NVM_DIR/versions/node/$target"
-    pgrep -u "$UID" -f "$previous_path/" >/dev/null && return 75
-    # Explicit migration also works when a failed earlier run installed target.
-    nvm install -b --no-progress "$target" --latest-npm || return 1
-    nvm reinstall-packages "$previous" || return 1
-    for manifest in "$previous_path"/lib/node_modules/{*,@*/*}/package.json(N); do
-        module=${manifest#"$previous_path/lib/node_modules/"}
-        [[ "$module" == (npm|corepack)/package.json ]] && continue
-        [[ -f "$target_path/lib/node_modules/$module" ]] || return 1
-    done
-    [[ "v$(version "$target_path/bin/node")" == "$target" ]] || return 1
-    npm list -g --depth=0 >/dev/null || return 1
-    if [[ -e "$previous_path/bin/wrangler" ]]; then
-        version "$target_path/bin/wrangler" >/dev/null || return 1
+native_tools() {
+    update 'Claude CLI' claude claude update
+    update 'OpenAI Codex' codex codex update
+}
+node_tools() {
+    local latest=''
+    update nvm nvm update_nvm
+    if (( node_ready )) && command -v node >/dev/null; then
+        latest=$(nvm version-remote --lts </dev/null 2>/dev/null) || latest=''
     fi
-    pgrep -u "$UID" -f "$previous_path/" >/dev/null && return 75
-    nvm alias default "$target" && nvm uninstall "$previous"
+    # Discovery can overlap the native installs. Migrating their npm prefix must wait.
+    IFS= read -r || exit 1
+    update 'Node.js (LTS)' node update_node "$latest" || node_ready=0
+    update npm npm nvm install-latest-npm
+    update Wrangler wrangler npm install -g wrangler@latest --allow-scripts="$npm_config_allow_scripts" --strict-allow-scripts --logs-max=0 --no-fund
+    update '1Password CLI' op install_op
 }
-
-install_1password() {
-    local before channel=stable candidate expected pid attempt
-    local -a packages downloads active daemons
-    before=$(version "$op_target") || return 1
-    [[ "$before" != *-* ]] || channel=beta
-    "$op_target" update --channel "$channel" --directory "$temp_dir" || return 1
-    downloads=("$temp_dir"/*(N))
-    (( ${#downloads} )) || return 0
-    packages=("$temp_dir"/*.pkg(N))
-    (( ${#packages} == 1 )) || return 1
-    pkgutil --check-signature "$packages[1]" || return 1
-    pkgutil --expand-full "$packages[1]" "$temp_dir/unpacked" || return 1
-    candidate="$temp_dir/unpacked/op.pkg/Payload/op"
-    local requirement='anchor apple generic and identifier "com.1password.op" and certificate leaf[subject.OU] = "2BUA8C4S2C"'
-    codesign --verify --strict -R="$requirement" "$candidate" || return 1
-    expected=$(version "$candidate") || return 1
-    [[ -f "$op_target" && ! -L "$op_target" && -w "$op_target" ]] || return 1
-    # Only stop the auto-restarted cache daemon; leave active CLI work alone.
-    active=(${(f)"$(pgrep -u "$UID" -x op)"})
-    daemons=(${(f)"$(pgrep -u "$UID" -f '^([^[:space:]]*/)?op daemon([[:space:]]|$)')"})
-    for pid in "${active[@]}"; do
-        (( ${daemons[(Ie)$pid]} )) || return 1
-    done
-    if (( ${#daemons} )); then
-        kill -TERM "${daemons[@]}" || return 1
-        for attempt in {1..10}; do
-            pgrep -u "$UID" -x op >/dev/null || break
-            sleep 0.1
-        done
-    fi
-    pgrep -u "$UID" -x op >/dev/null && return 1
-    cp -p "$op_target" "$temp_dir/previous-op" || return 1
-    # The EXIT trap restores this backup on failure or cancellation. Copying
-    # over the user-owned file preserves the required /usr/local/bin location.
-    : > "$temp_dir/installing"
-    cp "$candidate" "$op_target" || return 1
-    codesign --verify --strict -R="$requirement" "$op_target" || return 1
-    [[ "$(version "$op_target")" == "$expected" ]] || return 1
-    rm "$temp_dir/installing"
-}
-
 print -r -- $'\nupdatett • Global Terminal Tools\n'
-update_tool uv uv env UV_NO_MODIFY_PATH=1 uv self update
-update_tool Ruff ruff uv tool upgrade ruff
-update_tool ty ty uv tool upgrade ty
-update_tool 'Claude CLI' claude claude update
-update_tool 'OpenAI Codex' codex codex update
-update_tool nvm nvm update_nvm
-update_tool 'Node.js (LTS)' node update_node
-update_tool npm npm nvm install-latest-npm
-update_tool Wrangler wrangler npm install -g wrangler@latest --allow-scripts=esbuild,workerd,fsevents --strict-allow-scripts --logs-max=0 --no-fund
-op_target=$(command -v op) || op_target=''
-temp_dir=$(mktemp -d "${TMPDIR:-/tmp}/updatett-op.XXXXXXXX") || exit 1
-update_tool '1Password CLI' op install_1password
+for group in uv_tools native_tools node_tools; do
+    coproc { "$group"; exit $failures }
+    workers+=($!)
+    exec {fd}<&p
+    streams+=($fd)
+done
+frames=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏)
+frame=0
+for fd in $streams; do
+    [[ $fd != $streams[-1] ]] || print -p -- ready
+    while IFS= read -ru "$fd" line; do
+        if [[ $line != $'\t'* ]]; then
+            print -r -- "$erase$line"
+        elif [[ -n $erase ]]; then
+            until zselect -t 0 "$fd"; do
+                printf '%s%s %s' "$erase" "${line#$'\t'}" "$frames[frame = frame % $#frames + 1]"
+                zselect -t 5 "$fd" && break
+            done
+        fi
+    done
+    exec {fd}<&-
+    wait "$workers[1]" || (( failures += $? ))
+    shift workers
+done
 print
 (( ! failures )) || print -r -- "$failures tool(s) failed."
 exit $(( failures > 0 ))

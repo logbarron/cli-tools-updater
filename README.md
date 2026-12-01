@@ -2,8 +2,11 @@
 
 One command to update this workstation's global terminal tools. It shows
 before/after versions, keeps going if a tool fails, and exits nonzero if any did.
-Update command output is hidden; failures show an exit code. The table below
-summarizes how each tool is updated.
+Update commands run quietly and report their exit code on failure.
+The uv tools, native CLI updates and nvm release checks can run at the same
+time. Node migration waits for the earlier installers to finish. The terminal
+shows a spinner while work is in progress. Piped output prints one row per
+tool in the order shown below.
 
 ![updatett demo](assets/updatett-demo.gif)
 
